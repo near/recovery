@@ -285,9 +285,9 @@ impl Raw {
         sha3::Sha3_512::digest(self.preimage()).to_vec()
     }
 
-    /// `sha3-512:<hex>`
+    /// `<scheme>:sha3-512:<hex>`
     fn commitment(&self) -> String {
-        format!("sha3-512:{}", hex(&self.hash()))
+        format!("{}:sha3-512:{}", self.0, hex(&self.hash()))
     }
 }
 
@@ -510,9 +510,6 @@ fn commit_only_schemes(sb: &Sandbox) {
         ("lms", 60),
         ("xmss", 68),
         ("xmssmt", 52),
-        // Not a canonical name: the contract cannot see it at registration, so
-        // it must still be revealable rather than stuck forever.
-        ("ml-dsa87", 2592),
     ] {
         let k = SecretKey::from_random(KeyType::ED25519);
         let account = account_of(&k.public_key());
@@ -525,6 +522,24 @@ fn commit_only_schemes(sb: &Sandbox) {
         let out = sb.send(&sb.relayer, &account, vec![call("recover", recover_args(&r))]).unwrap();
         assert!(out.logs.iter().any(|l| l.contains(&r.enc())), "{scheme}: event must carry the revealed key");
         assert!(sb.view_account(account.as_str()).is_err());
+    }
+
+    // Non-canonical schemes (a typo, or e.g. a seed) need `custom_scheme`, so a
+    // misspelling is caught at registration rather than discovered at reveal.
+    for scheme in ["ml-dsa87", "seed"] {
+        let k = SecretKey::from_random(KeyType::ED25519);
+        let account = account_of(&k.public_key());
+        let r = random_raw(scheme, 64);
+        assert_err(
+            sb.send(&sb.relayer, &account, vec![init(&k.public_key()), call("register", register_args(&account, &k, &r.commitment()))]),
+            "unknown scheme",
+        );
+        let mut args = register_args(&account, &k, &r.commitment());
+        args["custom_scheme"] = json!(true);
+        sb.send(&sb.relayer, &account, vec![init(&k.public_key()), call("register", args)]).unwrap();
+        assert_eq!(sb.view(&account, "get")["commitment"], r.commitment());
+        let out = sb.send(&sb.relayer, &account, vec![call("recover", recover_args(&r))]).unwrap();
+        assert!(out.logs.iter().any(|l| l.contains(&r.enc())), "{scheme}: event must carry the revealed key");
     }
 }
 
@@ -577,7 +592,7 @@ fn upgrades(sb: &Sandbox) {
     let wrong = rotation(&account, "update", &r1, &c2);
     assert_err(sb.send(&sb.relayer, &account, vec![upgrade(1, "rotate", wrong)]), "invalid signature");
     let not_committed = rotation(&account, "upgrade to v1", &r2, &c2);
-    assert_err(sb.send(&sb.relayer, &account, vec![upgrade(1, "rotate", not_committed)]), "revealed key does not match commitment");
+    assert_err(sb.send(&sb.relayer, &account, vec![upgrade(1, "rotate", not_committed)]), "revealed key scheme does not match commitment");
     assert_eq!(sb.view(&account, "version"), 0, "failed upgrades must roll back the code switch");
     assert_eq!(sb.view(&account, "get")["commitment"], c1);
 
@@ -588,7 +603,7 @@ fn upgrades(sb: &Sandbox) {
 
     // v0 knows only SHA3-512, so it rejects a SHA3-384 commitment.
     let r3 = SecretKey::from_random(KeyType::MLDSA65);
-    let c3 = format!("sha3-384:{}", hex(&sha3::Sha3_384::digest(Raw::from(&r3.public_key()).preimage())));
+    let c3 = format!("ml-dsa-65:sha3-384:{}", hex(&sha3::Sha3_384::digest(Raw::from(&r3.public_key()).preimage())));
     assert_err(sb.send(&sb.relayer, &account, vec![call("update", rotation(&account, "update", &r1, &c3))]), "unsupported hash");
 
     // Signed by R1 for "upgrade to v1": switches code and rotates to R2.
@@ -670,13 +685,15 @@ fn rejections(sb: &Sandbox) {
 
     // Commitments must name a supported hash and use lowercase hex of its length,
     // so the string signed in the message is canonical.
-    let digest = c.split_once(':').unwrap().1;
+    let digest = c.rsplit_once(':').unwrap().1;
     for (bad, needle) in [
-        (format!("sha3-512:{}", digest.to_uppercase()), "lowercase hex"),
-        (format!("SHA3-512:{digest}"), "unsupported hash"),
-        (format!("sha256:{}", &digest[..64]), "unsupported hash"),
-        (format!("sha3-512:{}", &digest[..64]), "invalid commitment length"),
-        (digest.to_owned(), "expected <hash>:<hex>"),
+        (format!("ml-dsa-65:sha3-512:{}", digest.to_uppercase()), "lowercase hex"),
+        (format!("ml-dsa-65:SHA3-512:{digest}"), "unsupported hash"),
+        (format!("ml-dsa-65:sha256:{}", &digest[..64]), "unsupported hash"),
+        (format!("ml-dsa-65:sha3-512:{}", &digest[..64]), "invalid commitment length"),
+        (format!("ml-dsa86:sha3-512:{digest}"), "unknown scheme"),
+        (format!("ML-DSA-65:sha3-512:{digest}"), "invalid scheme name"),
+        (format!("sha3-512:{digest}"), "expected <scheme>:<hash>:<hex>"),
     ] {
         let mut args = register_args(&account, &k, &c);
         args["commitment"] = json!(bad);
@@ -694,20 +711,21 @@ fn rejections(sb: &Sandbox) {
     let next = commitment(&k.public_key());
     assert_err(
         sb.send(&sb.relayer, &account, vec![call("update", rotation(&account, "update", &k, &next))]),
-        "revealed key does not match commitment",
+        "revealed key scheme does not match commitment",
     );
 
     // Correct revealed key, but signed for a different action.
     let args = rotation(&account, "upgrade to v1", &r, &next);
     assert_err(sb.send(&sb.relayer, &account, vec![call("update", args)]), "invalid signature");
 
-    // A revealed key with the right bytes under another scheme name does not match.
+    // The scheme is fixed in clear: a key of another scheme cannot be revealed
+    // against it, even one with a colliding digest (no downgrade to ML-DSA-44).
     let mut wrong_scheme = Raw::from(&r.public_key());
     wrong_scheme.0 = "ml-dsa-44".into();
     wrong_scheme.1.truncate(1312);
     assert_err(
         sb.send(&sb.relayer, &account, vec![call("recover", recover_args(&wrong_scheme))]),
-        "revealed key does not match commitment",
+        "revealed key scheme does not match commitment",
     );
 
     // Keys too long to reveal, and verifiable schemes with the wrong length.

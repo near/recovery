@@ -13,7 +13,7 @@ Each key `K` has exactly one registry account, a `0u` (NEP-655) account derived 
 ```
 id(K) = 0u...( UniversalStateInit::V1 { code: AccountId("v0.recover"), data: {"k": sha3_512(K)}, access_keys: {} } )
 preimage(key) = "<scheme>:" ‖ raw key bytes
-commitment(R) = "<hash>:" ‖ hex(hash(preimage(R)))        e.g. sha3-512:…
+commitment(R) = "<scheme>:<hash>:" ‖ hex(hash(preimage(R)))   e.g. ml-dsa-65:sha3-512:…
 ```
 
 - **register:** `K` signs the commitment to `R`, and anyone can submit it. It's stored with `registered_at = block height`.
@@ -24,12 +24,13 @@ The design has no cross-contract calls, no storage deposit (zero-balance account
 
 ## Schemes
 
-Keys and signatures are passed as `"<scheme>:<base64>"`. The contract never sees a commitment's scheme: it only receives the hash. It checks scheme names only on keys that are passed in clear.
+Keys and signatures are passed as `"<scheme>:<base64>"`.
 
-- **Verified on-chain:** `ed25519`, `secp256k1`, `ml-dsa-65`. These are the schemes `K` can use and `R` can sign with in update and upgrade. The contract checks their key and signature lengths.
-- **Revealed by `recover`:** any scheme named `[a-z0-9-]{1,32}` with a key up to 8 KiB. Revealing is just showing a preimage, so a nonstandard name must never make a commitment unrevealable.
+The commitment names R's scheme **in clear**, and a reveal must be a key of exactly that scheme with that scheme's key length. A hash preimage attack therefore can't substitute a weaker scheme, for example downgrading ML-DSA-65 to ML-DSA-44. The forged preimage would have to be a key of the committed scheme whose secret key the attacker holds. Revealing the scheme leaks R's algorithm, but not R itself.
 
-Clients must use the canonical names below when creating commitments, because that's the only place a misspelling can be caught:
+- **Verified on-chain:** `ed25519`, `secp256k1`, `ml-dsa-65`. These are the schemes `K` can use and `R` can sign with in update and upgrade.
+- **Canonical:** new commitments must name a scheme from the table below, so a misspelling fails at registration rather than at reveal.
+- **Custom:** with `custom_scheme: true`, a commitment may name any scheme `[a-z0-9-]{1,32}`, for example `seed`. This isn't recommended: nothing checks the name, consumers may not recognize it, and `recover` publishes the preimage. Revealing a seed would give away every key derived from it.
 
 | Scheme | Public key (bytes) |
 |---|---|
@@ -52,7 +53,7 @@ The property that matters here is preimage resistance. Collision resistance does
 
 ## Signed messages
 
-The message is `NEAR recovery: <action> <0u account> commitment <hash>:<hex>`, where `<action>` is `register on v<N>`, `update` or `upgrade to v<N>`.
+The message is `NEAR recovery: <action> <0u account> commitment <scheme>:<hash>:<hex>`, where `<action>` is `register on v<N>`, `update` or `upgrade to v<N>`.
 The message names the instance account, which binds it to `K` and to this registry. The optional `format` field says how a wallet wrapped the message before signing:
 
 | `format` | Wallets | Schemes | Signed bytes |
