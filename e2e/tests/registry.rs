@@ -90,6 +90,12 @@ impl Sandbox {
         config["rpc"]["addr"] = json!(format!("127.0.0.1:{rpc_port}"));
         config["network"]["addr"] = json!(format!("127.0.0.1:{}", free_port()));
         std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        // Fast-forward stops before each epoch boundary; one long epoch lets the
+        // tests jump past the 182-day reveal window in a single call.
+        let genesis_path = home.path().join("genesis.json");
+        let mut genesis: Value = serde_json::from_slice(&std::fs::read(&genesis_path).unwrap()).unwrap();
+        genesis["epoch_length"] = json!(1_000_000_000u64);
+        std::fs::write(&genesis_path, serde_json::to_vec_pretty(&genesis).unwrap()).unwrap();
 
         let log = std::fs::File::create(home.path().join("neard.log")).unwrap();
         let node = Command::new(&neard)
@@ -223,6 +229,28 @@ impl Sandbox {
             logs.extend(o["outcome"]["logs"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()));
         }
         Ok(Outcome { logs, gas_burnt })
+    }
+
+    fn block_timestamp(&self) -> u64 {
+        self.rpc("block", json!({"finality": "final"})).unwrap()["header"]["timestamp"].as_u64().unwrap()
+    }
+
+    /// Advances block time by at least `secs` via `sandbox_fast_forward`, which
+    /// shifts timestamps by the average block production delay per skipped block.
+    fn fast_forward(&self, secs: u64) {
+        let config: Value =
+            serde_json::from_slice(&std::fs::read(self._home.path().join("config.json")).unwrap()).unwrap();
+        let ns = |d: &Value| d["secs"].as_u64().unwrap() * 1_000_000_000 + d["nanos"].as_u64().unwrap();
+        let avg = (ns(&config["consensus"]["min_block_production_delay"])
+            + ns(&config["consensus"]["max_block_production_delay"]))
+            / 2;
+        let target = self.block_timestamp() + secs * 1_000_000_000;
+        self.rpc("sandbox_fast_forward", json!({"delta_height": secs * 1_000_000_000 / avg + 10})).unwrap();
+        let start = Instant::now();
+        while self.block_timestamp() < target {
+            assert!(start.elapsed() < Duration::from_secs(120), "fast-forward did not reach the target time");
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 
     fn view_account(&self, account: &str) -> Result<Value, Value> {
@@ -436,21 +464,30 @@ fn registry_e2e() {
         .unwrap();
     }
 
-    for (k_type, r_type) in [
+    let recovered: Vec<Recovered> = [
         (KeyType::ED25519, KeyType::MLDSA65),
         (KeyType::SECP256K1, KeyType::SECP256K1),
         (KeyType::MLDSA65, KeyType::ED25519),
-    ] {
-        lifecycle(&sb, k_type, r_type);
-    }
+    ]
+    .into_iter()
+    .map(|(k_type, r_type)| lifecycle(&sb, k_type, r_type))
+    .collect();
     commit_only_schemes(&sb);
     upgrades(&sb);
     rejections(&sb);
     wallet_formats(&sb);
+    sweeps(&sb, recovered);
 }
 
-/// register → update → recover → re-register, with `K` of `k_type` and recovery keys of `r_type`.
-fn lifecycle(sb: &Sandbox, k_type: KeyType, r_type: KeyType) {
+/// A recovered instance, swept and re-registered at the end.
+struct Recovered {
+    k: SecretKey,
+    account: AccountId,
+    registered_at: u64,
+}
+
+/// register → update → recover, with `K` of `k_type` and recovery keys of `r_type`.
+fn lifecycle(sb: &Sandbox, k_type: KeyType, r_type: KeyType) -> Recovered {
     println!("--- lifecycle K={k_type} R={r_type}");
     let k = SecretKey::from_random(k_type);
     let r1 = SecretKey::from_random(r_type);
@@ -481,18 +518,50 @@ fn lifecycle(sb: &Sandbox, k_type: KeyType, r_type: KeyType) {
         "revealed key does not match commitment",
     );
 
-    // Recover by revealing R2, no signature: event + account deleted.
+    // Recover by revealing R2, no signature: event + frozen revealed state.
     let out = sb.send(&sb.relayer, &account, vec![call("recover", recover_args(&Raw::from(&r2.public_key())))]).unwrap();
     println!("recover:  {} Tgas", out.gas_burnt / 10u64.pow(12));
     let event = out.logs.iter().find(|l| l.starts_with("EVENT_JSON:")).expect("recover event");
     let event: Value = serde_json::from_str(&event["EVENT_JSON:".len()..]).unwrap();
     assert_eq!(event["data"]["revealed"], enc(&r2.public_key()));
+    assert_eq!(event["data"]["commitment"], c2);
     assert_eq!(event["data"]["registered_at"].as_u64().unwrap(), registered_at);
-    assert!(sb.view_account(account.as_str()).is_err(), "account must be deleted");
+    let entry = sb.view(&account, "get");
+    assert_eq!(entry["commitment"], c2);
+    assert_eq!(entry["revealed_at"], event["data"]["revealed_at"]);
+    assert_eq!(sb.view_account(account.as_str()).unwrap()["amount"], "0", "still a zero-balance account");
 
-    // K can register again; the new entry carries a later registered_at.
-    sb.send(&sb.relayer, &account, vec![init(&k.public_key()), call("register", register_args(&account, &k, &c1))]).unwrap();
-    assert!(sb.view(&account, "get")["registered_at"].as_u64().unwrap() > registered_at);
+    // Frozen: no rotation, upgrade, second reveal, re-registration or early sweep.
+    let c3 = commitment(&k.public_key());
+    assert_err(sb.send(&sb.relayer, &account, vec![call("update", rotation(&account, "update", &r2, &c3))]), "already recovered");
+    assert_err(sb.send(&sb.relayer, &account, vec![upgrade(1, "rotate", rotation(&account, "upgrade to v1", &r2, &c3))]), "already recovered");
+    assert_err(sb.send(&sb.relayer, &account, vec![call("recover", recover_args(&Raw::from(&r2.public_key())))]), "already recovered");
+    assert_err(sb.send(&sb.relayer, &account, vec![call("register", register_args(&account, &k, &c1))]), "already registered");
+    assert_err(sb.send(&sb.relayer, &account, vec![call("sweep", json!({}))]), "reveal window has not ended");
+    assert_eq!(sb.view(&account, "version"), 0);
+
+    Recovered { k, account, registered_at }
+}
+
+/// After the reveal window, anyone sweeps recovered instances; the key can then
+/// register again, with a later registered_at.
+fn sweeps(sb: &Sandbox, recovered: Vec<Recovered>) {
+    println!("--- sweeps");
+    // An instance that was never recovered cannot be swept.
+    let k = SecretKey::from_random(KeyType::ED25519);
+    let account = account_of(&k.public_key());
+    let c = commitment(&SecretKey::from_random(KeyType::MLDSA65).public_key());
+    sb.send(&sb.relayer, &account, vec![init(&k.public_key()), call("register", register_args(&account, &k, &c))]).unwrap();
+    assert_err(sb.send(&sb.relayer, &account, vec![call("sweep", json!({}))]), "not recovered");
+
+    sb.fast_forward(182 * 24 * 60 * 60 + 60);
+    for r in recovered {
+        let out = sb.send(&sb.relayer, &r.account, vec![call("sweep", json!({}))]).unwrap();
+        println!("sweep:    {} Tgas", out.gas_burnt / 10u64.pow(12));
+        assert!(sb.view_account(r.account.as_str()).is_err(), "swept account must be deleted");
+        sb.send(&sb.relayer, &r.account, vec![init(&r.k.public_key()), call("register", register_args(&r.account, &r.k, &c))]).unwrap();
+        assert!(sb.view(&r.account, "get")["registered_at"].as_u64().unwrap() > r.registered_at);
+    }
 }
 
 /// Every commit-only scheme can be registered and revealed, but not used to sign.
@@ -521,7 +590,7 @@ fn commit_only_schemes(sb: &Sandbox) {
 
         let out = sb.send(&sb.relayer, &account, vec![call("recover", recover_args(&r))]).unwrap();
         assert!(out.logs.iter().any(|l| l.contains(&r.enc())), "{scheme}: event must carry the revealed key");
-        assert!(sb.view_account(account.as_str()).is_err());
+        assert!(!sb.view(&account, "get")["revealed_at"].is_null(), "{scheme}: must be in revealed state");
     }
 
     // Non-canonical schemes (a typo, or e.g. a seed) need `custom_scheme`, so a

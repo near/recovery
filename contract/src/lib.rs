@@ -39,8 +39,12 @@ const VERSION: u32 = match option_env!("RECOVER_VERSION") {
 /// NEP-413 off-chain message prefix tag (NEP-461): `2^31 + 413`.
 const NEP413_TAG: u32 = (1 << 31) + 413;
 
-/// Entry: borsh `(scheme, hash name, digest, registered_at)`.
+/// Entry: borsh `(scheme, hash name, digest, registered_at, revealed_at)`.
 const ENTRY: &[u8] = b"c";
+
+/// How long a recovered instance keeps its record before anyone may sweep it:
+/// 182 days (26 weeks), by block timestamp.
+const REVEAL_WINDOW_SECS: u64 = 182 * 24 * 60 * 60;
 
 /// Hash functions for commitments: name and digest length. Every version must
 /// keep every hash any version ever accepted, so stored commitments stay
@@ -84,6 +88,9 @@ pub struct Entry {
     pub commitment: String,
     /// Block height of the original registration, kept across updates.
     pub registered_at: u64,
+    /// Unix time (seconds) of `recover`, if recovered. The instance is then
+    /// frozen and can be swept [`REVEAL_WINDOW_SECS`] later.
+    pub revealed_at: Option<u64>,
 }
 
 /// First commitment, signed by the key `K` this account is bound to.
@@ -185,17 +192,31 @@ impl Registry {
         );
     }
 
-    /// Reveals the committed key, logs it and deletes this account, sending its
-    /// balance to the caller. Knowing the preimage is enough: the recovery key's
-    /// authority is exercised by whoever consumes the record.
-    pub fn recover(revealed: String) -> Promise {
-        let entry = read_entry();
-        let (key, registered_at) = reveal(&revealed);
+    /// Reveals the committed key and freezes the instance: the record stays
+    /// readable for [`REVEAL_WINDOW_SECS`], then anyone may [`Self::sweep`] it.
+    /// Knowing the preimage is enough: the recovery key's authority is exercised
+    /// by whoever consumes the record. The key itself is only in the event, so
+    /// the account stays within the zero-balance limit.
+    pub fn recover(revealed: String) {
+        let (key, commitment, registered_at) = reveal(&revealed);
+        let revealed_at = env::block_timestamp() / 1_000_000_000;
         env::log_str(&format!(
-            r#"EVENT_JSON:{{"standard":"recover","version":"1.0.0","event":"recover","data":{{"revealed":"{}","commitment":"{}","registered_at":{registered_at}}}}}"#,
+            r#"EVENT_JSON:{{"standard":"recover","version":"1.0.0","event":"recover","data":{{"revealed":"{}","commitment":"{commitment}","registered_at":{registered_at},"revealed_at":{revealed_at}}}}}"#,
             key.canonical(),
-            entry.unwrap().0
         ));
+        write_entry(&commitment, registered_at, Some(revealed_at));
+    }
+
+    /// Deletes a recovered instance once its reveal window has passed, sending
+    /// its balance to the caller. Anyone may call it.
+    pub fn sweep() -> Promise {
+        let revealed_at = read_entry()
+            .and_then(|e| e.2)
+            .unwrap_or_else(|| env::panic_str("not recovered"));
+        require!(
+            env::block_timestamp() / 1_000_000_000 >= revealed_at + REVEAL_WINDOW_SECS,
+            "reveal window has not ended"
+        );
         Promise::new(env::current_account_id()).delete_account(env::predecessor_account_id())
     }
 
@@ -230,9 +251,10 @@ impl Registry {
     }
 
     pub fn get() -> Option<Entry> {
-        read_entry().map(|(commitment, registered_at)| Entry {
+        read_entry().map(|(commitment, registered_at, revealed_at)| Entry {
             commitment: commitment.to_string(),
             registered_at,
+            revealed_at,
         })
     }
 
@@ -261,13 +283,13 @@ fn register_key(registration: Registration) {
         registration.nonce.as_ref(),
         registration.format.unwrap_or_default(),
     );
-    write_entry(&new, env::block_height());
+    write_entry(&new, env::block_height(), None);
 }
 
 /// Verifies `rotation` by the currently committed key for `action` and stores
 /// its new commitment, keeping the original registration height.
 fn rotate(rotation: Rotation, action: &str) {
-    let (key, registered_at) = reveal(&rotation.revealed);
+    let (key, _, registered_at) = reveal(&rotation.revealed);
     let new = Commitment::parse(
         &rotation.commitment,
         rotation.custom_scheme.unwrap_or(false),
@@ -278,14 +300,16 @@ fn rotate(rotation: Rotation, action: &str) {
         rotation.nonce.as_ref(),
         rotation.format.unwrap_or_default(),
     );
-    write_entry(&new, registered_at);
+    write_entry(&new, registered_at, None);
 }
 
-/// Parses `revealed`, checks it against the stored commitment and returns it
-/// with the original registration height.
-fn reveal(revealed: &str) -> (Key, u64) {
-    let (commitment, registered_at) =
+/// Parses `revealed`, checks it against the stored commitment of a
+/// not-yet-recovered instance and returns it with the commitment and the
+/// original registration height.
+fn reveal(revealed: &str) -> (Key, Commitment, u64) {
+    let (commitment, registered_at, revealed_at) =
         read_entry().unwrap_or_else(|| env::panic_str("not registered"));
+    require!(revealed_at.is_none(), "already recovered");
     let key = Key::parse(revealed);
     require!(
         key.scheme == commitment.scheme,
@@ -298,7 +322,7 @@ fn reveal(revealed: &str) -> (Key, u64) {
         key.digest(&commitment.hash) == commitment.digest,
         "revealed key does not match commitment"
     );
-    (key, registered_at)
+    (key, commitment, registered_at)
 }
 
 /// `NEAR recovery: <action> <this account> commitment <scheme>:<hash>:<hex>`
@@ -498,20 +522,26 @@ impl std::fmt::Display for Commitment {
     }
 }
 
-fn read_entry() -> Option<(Commitment, u64)> {
-    let (scheme, hash, digest, registered_at): (String, String, Vec<u8>, u64) =
-        borsh::from_slice(&env::storage_read(ENTRY)?).unwrap();
+/// `(commitment, registered_at, revealed_at)`
+fn read_entry() -> Option<(Commitment, u64, Option<u64>)> {
+    let (scheme, hash, digest, registered_at, revealed_at): (
+        String,
+        String,
+        Vec<u8>,
+        u64,
+        Option<u64>,
+    ) = borsh::from_slice(&env::storage_read(ENTRY)?).unwrap();
     let commitment = Commitment {
         scheme,
         hash,
         digest,
     };
-    Some((commitment, registered_at))
+    Some((commitment, registered_at, revealed_at))
 }
 
-fn write_entry(commitment: &Commitment, registered_at: u64) {
+fn write_entry(commitment: &Commitment, registered_at: u64, revealed_at: Option<u64>) {
     let c = commitment;
-    let entry = (&c.scheme, &c.hash, &c.digest, registered_at);
+    let entry = (&c.scheme, &c.hash, &c.digest, registered_at, revealed_at);
     env::storage_write(ENTRY, &borsh::to_vec(&entry).unwrap());
 }
 

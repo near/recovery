@@ -18,7 +18,8 @@ commitment(R) = "<scheme>:<hash>:" ‖ hex(hash(preimage(R)))   e.g. ml-dsa-65:s
 
 - **register:** `K` signs the commitment to `R`, and anyone can submit it. It's stored with `registered_at = block height`.
 - **update:** the committed `R` signs a new commitment. `K` can never change anything.
-- **recover:** reveal `R`. No signature is needed, because R's authority is exercised by whoever consumes the record. It emits an event and deletes the account.
+- **recover:** reveal `R`. No signature is needed, because R's authority is exercised by whoever consumes the record. It emits an event with `R` and freezes the instance in a **revealed state**. For 182 days the commitment and `revealed_at` stay readable from state, and nothing can change, re-register or reveal again.
+- **sweep:** after the 182 days, anyone can delete the account, and its balance goes to the caller. Only then can `K` register again.
 
 The design has no cross-contract calls, no storage deposit (zero-balance accounts), and spreads across shards automatically.
 
@@ -77,7 +78,7 @@ A signature made for one format doesn't verify under another. Bitcoin Taproot (B
 
 1. Derive `id(K)` yourself. Never trust another account just because its data contains `k = sha3_512(K)`: anyone can create one with their own access keys.
 2. Trust only entries whose `registered_at` predates the break.
-3. The first `recover` event for `K` is final. Re-registration after `recover` is possible but always later.
+3. The first `recover` for `K` is final. During the 182-day window it can be proven from state: `get` returns the commitment and `revealed_at`, and the claimed `R` must hash to that commitment. After `sweep` it's in the `recover` event. A re-registration after the sweep is always later.
 
 `recover` retires `K`: anything still controlled only by `K` afterwards is unprotected.
 
