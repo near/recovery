@@ -463,6 +463,21 @@ fn registry_e2e() {
         )
         .unwrap();
     }
+    // v2 stands in for a malicious version, published e.g. with stolen DAO
+    // keys: its `migrate` accepts anything.
+    sb.send(
+        &registry,
+        &format!("v2.{REGISTRY}").parse().unwrap(),
+        vec![
+            Action::CreateAccount(CreateAccountAction {}),
+            Action::Transfer(TransferAction { deposit: Balance::from_near(50) }),
+            Action::DeployGlobalContract(DeployGlobalContractAction {
+                code: NOOP_MIGRATE_WASM.to_vec().into(),
+                deploy_mode: GlobalContractDeployMode::AccountId,
+            }),
+        ],
+    )
+    .unwrap();
 
     let recovered: Vec<Recovered> = [
         (KeyType::ED25519, KeyType::MLDSA65),
@@ -478,6 +493,15 @@ fn registry_e2e() {
     wallet_formats(&sb);
     sweeps(&sb, recovered);
 }
+
+/// `(module (func (export "migrate")))`
+const NOOP_MIGRATE_WASM: &[u8] = &[
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+    0x03, 0x02, 0x01, 0x00, // func 0: type 0
+    0x07, 0x0b, 0x01, 0x07, b'm', b'i', b'g', b'r', b'a', b't', b'e', 0x00, 0x00, // export
+    0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, // code: empty body
+];
 
 /// A recovered instance, swept and re-registered at the end.
 struct Recovered {
@@ -502,15 +526,18 @@ fn lifecycle(sb: &Sandbox, k_type: KeyType, r_type: KeyType) -> Recovered {
     let entry = sb.view(&account, "get");
     assert_eq!(entry["commitment"], c1);
     let registered_at = entry["registered_at"].as_u64().unwrap();
+    assert_eq!(entry["updated_at"].as_u64().unwrap(), registered_at);
     assert_eq!(sb.view_account(account.as_str()).unwrap()["amount"], "0", "zero-balance account");
 
-    // Rotate with R1; registered_at is preserved.
+    // Rotate with R1; registered_at is preserved, updated_at moves.
     let c2 = commitment(&r2.public_key());
     let out = sb.send(&sb.relayer, &account, vec![call("update", rotation(&account, "update", &r1, &c2))]).unwrap();
     println!("update:   {} Tgas", out.gas_burnt / 10u64.pow(12));
     let entry = sb.view(&account, "get");
     assert_eq!(entry["commitment"], c2);
     assert_eq!(entry["registered_at"].as_u64().unwrap(), registered_at);
+    let updated_at = entry["updated_at"].as_u64().unwrap();
+    assert!(updated_at > registered_at);
 
     // R1 is no longer committed.
     assert_err(
@@ -526,6 +553,7 @@ fn lifecycle(sb: &Sandbox, k_type: KeyType, r_type: KeyType) -> Recovered {
     assert_eq!(event["data"]["revealed"], enc(&r2.public_key()));
     assert_eq!(event["data"]["commitment"], c2);
     assert_eq!(event["data"]["registered_at"].as_u64().unwrap(), registered_at);
+    assert_eq!(event["data"]["updated_at"].as_u64().unwrap(), updated_at);
     let entry = sb.view(&account, "get");
     assert_eq!(entry["commitment"], c2);
     assert_eq!(entry["revealed_at"], event["data"]["revealed_at"]);
@@ -535,6 +563,7 @@ fn lifecycle(sb: &Sandbox, k_type: KeyType, r_type: KeyType) -> Recovered {
     let c3 = commitment(&k.public_key());
     assert_err(sb.send(&sb.relayer, &account, vec![call("update", rotation(&account, "update", &r2, &c3))]), "already recovered");
     assert_err(sb.send(&sb.relayer, &account, vec![upgrade(1, "rotate", rotation(&account, "upgrade to v1", &r2, &c3))]), "already recovered");
+    assert_err(sb.send(&sb.relayer, &account, vec![upgrade(2, "rotate", rotation(&account, "upgrade to v2", &r2, &c3))]), "already recovered");
     assert_err(sb.send(&sb.relayer, &account, vec![call("recover", recover_args(&Raw::from(&r2.public_key())))]), "already recovered");
     assert_err(sb.send(&sb.relayer, &account, vec![call("register", register_args(&account, &k, &c1))]), "already registered");
     assert_err(sb.send(&sb.relayer, &account, vec![call("sweep", json!({}))]), "reveal window has not ended");
@@ -593,7 +622,7 @@ fn commit_only_schemes(sb: &Sandbox) {
         assert!(!sb.view(&account, "get")["revealed_at"].is_null(), "{scheme}: must be in revealed state");
     }
 
-    // Non-canonical schemes (a typo, or e.g. a seed) need `custom_scheme`, so a
+    // Non-canonical schemes (a typo, or e.g. a seed) need `custom`, so a
     // misspelling is caught at registration rather than discovered at reveal.
     for scheme in ["ml-dsa87", "seed"] {
         let k = SecretKey::from_random(KeyType::ED25519);
@@ -604,7 +633,7 @@ fn commit_only_schemes(sb: &Sandbox) {
             "unknown scheme",
         );
         let mut args = register_args(&account, &k, &r.commitment());
-        args["custom_scheme"] = json!(true);
+        args["custom"] = json!(true);
         sb.send(&sb.relayer, &account, vec![init(&k.public_key()), call("register", args)]).unwrap();
         assert_eq!(sb.view(&account, "get")["commitment"], r.commitment());
         let out = sb.send(&sb.relayer, &account, vec![call("recover", recover_args(&r))]).unwrap();
@@ -626,13 +655,14 @@ fn upgrades(sb: &Sandbox) {
     let c = commitment(&r.public_key());
 
     // Empty instances cannot be moved by others: a registration by another key,
-    // or the owner's v0 registration replayed as an upgrade, fails in v1.migrate
-    // and the code switch rolls back.
+    // or the owner's v0 registration replayed as an upgrade, fails before the
+    // code switch.
     let other = SecretKey::from_random(KeyType::ED25519);
     assert_err(
         sb.send(&sb.relayer, &account, vec![init(&k.public_key()), upgrade(1, "register", register_args_on(1, &account, &other, &c))]),
         "not the canonical account for this key",
     );
+    sb.send(&sb.relayer, &account, vec![init(&k.public_key())]).unwrap();
     assert_err(
         sb.send(&sb.relayer, &account, vec![upgrade(1, "register", register_args_on(0, &account, &k, &c))]),
         "invalid signature",
@@ -670,10 +700,21 @@ fn upgrades(sb: &Sandbox) {
     assert_err(sb.send(&sb.relayer, &account, vec![upgrade(0, "rotate", ok.clone())]), "can only upgrade to a newer version");
     assert_err(sb.send(&sb.relayer, &account, vec![call("migrate", json!({"auth": {"rotate": ok.clone()}}))]), "only via upgrade");
 
-    // v0 knows only SHA3-512, so it rejects a SHA3-384 commitment.
+    // v0 knows only SHA3-512, so a SHA3-384 commitment needs `custom`.
     let r3 = SecretKey::from_random(KeyType::MLDSA65);
     let c3 = format!("ml-dsa-65:sha3-384:{}", hex(&sha3::Sha3_384::digest(Raw::from(&r3.public_key()).preimage())));
-    assert_err(sb.send(&sb.relayer, &account, vec![call("update", rotation(&account, "update", &r1, &c3))]), "unsupported hash");
+    assert_err(sb.send(&sb.relayer, &account, vec![call("update", rotation(&account, "update", &r1, &c3))]), "unknown hash");
+
+    // A malicious v2 cannot take over the instance: v0 checks the reveal and
+    // R1's signature before switching.
+    for (bad, needle) in [
+        (rotation(&account, "upgrade to v2", &r2, &c2), "revealed key scheme does not match commitment"),
+        (rotation(&account, "upgrade to v1", &r1, &c2), "invalid signature"),
+    ] {
+        assert_err(sb.send(&sb.relayer, &account, vec![upgrade(2, "rotate", bad)]), needle);
+    }
+    assert_err(sb.send(&sb.relayer, &account, vec![upgrade(2, "register", register_args_on(2, &account, &k, &c2))]), "already registered");
+    assert_eq!(sb.view(&account, "version"), 0);
 
     // Signed by R1 for "upgrade to v1": switches code and rotates to R2.
     let out = sb.send(&sb.relayer, &account, vec![upgrade(1, "rotate", ok)]).unwrap();
@@ -689,6 +730,29 @@ fn upgrades(sb: &Sandbox) {
     assert_eq!(sb.view(&account, "get")["commitment"], c3);
     let out = sb.send(&sb.relayer, &account, vec![call("recover", recover_args(&Raw::from(&r3.public_key())))]).unwrap();
     assert!(out.logs.iter().any(|l| l.contains(&c3)), "event must carry the commitment");
+
+    // A hash only a later version implements: v0 stores it with `custom` but
+    // cannot reveal it; after upgrading, v1 can.
+    let k = SecretKey::from_random(KeyType::ED25519);
+    let account = account_of(&k.public_key());
+    let mut args = register_args(&account, &k, &c3);
+    args["custom"] = json!(true);
+    sb.send(&sb.relayer, &account, vec![init(&k.public_key()), call("register", args)]).unwrap();
+    assert_err(sb.send(&sb.relayer, &account, vec![call("recover", recover_args(&Raw::from(&r3.public_key())))]), "unsupported hash");
+    sb.send(&sb.relayer, &account, vec![upgrade(1, "rotate", rotation(&account, "upgrade to v1", &r3, &c1))]).unwrap();
+    assert_eq!(sb.view(&account, "get")["commitment"], c1);
+
+    // An empty instance cannot be moved to v2 without K.
+    let k = SecretKey::from_random(KeyType::ED25519);
+    let account = account_of(&k.public_key());
+    let other = SecretKey::from_random(KeyType::ED25519);
+    assert_err(
+        sb.send(&sb.relayer, &account, vec![init(&k.public_key()), upgrade(2, "register", register_args_on(2, &account, &other, &c1))]),
+        "not the canonical account for this key",
+    );
+    sb.send(&sb.relayer, &account, vec![init(&k.public_key())]).unwrap();
+    assert_err(sb.send(&sb.relayer, &account, vec![upgrade(2, "register", register_args_on(1, &account, &k, &c1))]), "invalid signature");
+    assert_eq!(sb.view(&account, "version"), 0);
 }
 
 fn rejections(sb: &Sandbox) {
@@ -752,13 +816,13 @@ fn rejections(sb: &Sandbox) {
     args["key"] = json!(random_raw("slh-dsa-sha2-128s", 32).enc());
     assert_err(sb.send(&sb.relayer, &account, vec![call("register", args)]), "not the canonical account");
 
-    // Commitments must name a supported hash and use lowercase hex of its length,
+    // Commitments must name a known hash and use lowercase hex of its length,
     // so the string signed in the message is canonical.
     let digest = c.rsplit_once(':').unwrap().1;
     for (bad, needle) in [
         (format!("ml-dsa-65:sha3-512:{}", digest.to_uppercase()), "lowercase hex"),
-        (format!("ml-dsa-65:SHA3-512:{digest}"), "unsupported hash"),
-        (format!("ml-dsa-65:sha256:{}", &digest[..64]), "unsupported hash"),
+        (format!("ml-dsa-65:SHA3-512:{digest}"), "invalid hash name"),
+        (format!("ml-dsa-65:sha256:{}", &digest[..64]), "unknown hash"),
         (format!("ml-dsa-65:sha3-512:{}", &digest[..64]), "invalid commitment length"),
         (format!("ml-dsa86:sha3-512:{digest}"), "unknown scheme"),
         (format!("ML-DSA-65:sha3-512:{digest}"), "invalid scheme name"),
@@ -768,6 +832,11 @@ fn rejections(sb: &Sandbox) {
         args["commitment"] = json!(bad);
         assert_err(sb.send(&sb.relayer, &account, vec![call("register", args)]), needle);
     }
+    // A custom hash still needs a digest of 16 to 128 bytes.
+    let mut args = register_args(&account, &k, &c);
+    args["commitment"] = json!(format!("ml-dsa-65:future-hash:{}", &digest[..16]));
+    args["custom"] = json!(true);
+    assert_err(sb.send(&sb.relayer, &account, vec![call("register", args)]), "invalid commitment length");
 
     // Happy register, then a second register fails.
     sb.send(&sb.relayer, &account, vec![call("register", register_args(&account, &k, &c))]).unwrap();

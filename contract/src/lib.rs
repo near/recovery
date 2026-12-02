@@ -3,8 +3,8 @@
 //! Every registered key `K` has exactly one instance: the `0u` account derived
 //! from the v0 init `{code: v0.recover, data: {"k": sha3_512(K)}, access_keys: {}}`.
 //! The instance stores at most one entry: a commitment
-//! `<scheme>:<hash>:<hex>` to a recovery key `R` and the block height of the
-//! original registration.
+//! `<scheme>:<hash>:<hex>` to a recovery key `R`, the block heights of the
+//! original registration and of the last change, and the time of the reveal.
 //!
 //! A key's preimage is `"<scheme>:" ‖ raw key bytes`. Keys and signatures travel
 //! as `"<scheme>:<base64>"`. The commitment names `R`'s scheme in clear, so a
@@ -19,8 +19,10 @@
 //! Versions are immutable global contracts at `v<N>.recover`. An instance moves
 //! to a newer version via [`Registry::upgrade`], which switches code and calls
 //! `migrate` of the new version in the same receipt. Every upgrade is
-//! authorized and verified by the new version: an empty instance registers
-//! there (signed by `K`), a registered one rotates its commitment (signed by `R`).
+//! authorized: an empty instance registers there (signed by `K`), a registered
+//! one rotates its commitment (signed by `R`). The current version checks all
+//! it can before switching, so a version published later cannot take over an
+//! instance without its owner; the new version verifies the rest.
 
 use near_sdk::base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use near_sdk::serde_json::json;
@@ -39,16 +41,18 @@ const VERSION: u32 = match option_env!("RECOVER_VERSION") {
 /// NEP-413 off-chain message prefix tag (NEP-461): `2^31 + 413`.
 const NEP413_TAG: u32 = (1 << 31) + 413;
 
-/// Entry: borsh `(scheme, hash name, digest, registered_at, revealed_at)`.
+/// Entry: borsh `(scheme, hash name, digest, registered_at, updated_at, revealed_at)`.
 const ENTRY: &[u8] = b"c";
 
 /// How long a recovered instance keeps its record before anyone may sweep it:
 /// 182 days (26 weeks), by block timestamp.
 const REVEAL_WINDOW_SECS: u64 = 182 * 24 * 60 * 60;
 
-/// Hash functions for commitments: name and digest length. Every version must
-/// keep every hash any version ever accepted, so stored commitments stay
+/// Known hash functions for commitments: name and digest length. Every version
+/// must keep every hash any version ever knew, so stored commitments stay
 /// revealable; it may stop accepting new commitments under a broken one.
+/// A `custom` commitment may name any other hash; it can only be revealed
+/// once a later version implements that hash.
 #[cfg(not(feature = "test-hash"))]
 const HASHES: &[(&str, usize)] = &[("sha3-512", 64)];
 /// Test builds add SHA3-384 to exercise rotating into another hash.
@@ -59,7 +63,7 @@ const KEY_HASH: &str = "sha3-512";
 
 /// Canonical schemes: name, accepted public key lengths, and signature length
 /// if this version verifies the scheme on-chain. New commitments must use one
-/// of these unless `custom_scheme` is set.
+/// of these unless `custom` is set.
 const SCHEMES: &[(&str, &[usize], Option<usize>)] = &[
     ("ed25519", &[32], Some(64)),
     ("secp256k1", &[64], Some(65)),
@@ -78,9 +82,11 @@ const SCHEMES: &[(&str, &[usize], Option<usize>)] = &[
     ("xmss", &[52, 68], None),
     ("xmssmt", &[52, 68], None),
 ];
-/// Bounds for any scheme name `[a-z0-9-]{1,32}` and revealed key (≤ 8 KiB).
-const MAX_SCHEME_LEN: usize = 32;
+/// Bounds for any scheme or hash name `[a-z0-9-]{1,32}`, revealed key (≤ 8 KiB)
+/// and the digest of a custom hash.
+const MAX_NAME_LEN: usize = 32;
 const MAX_KEY_LEN: usize = 8192;
+const CUSTOM_DIGEST_LEN: std::ops::RangeInclusive<usize> = 16..=128;
 
 #[near(serializers = [json])]
 pub struct Entry {
@@ -88,6 +94,9 @@ pub struct Entry {
     pub commitment: String,
     /// Block height of the original registration, kept across updates.
     pub registered_at: u64,
+    /// Block height of the last change to the commitment: the registration,
+    /// an update or an upgrade.
+    pub updated_at: u64,
     /// Unix time (seconds) of `recover`, if recovered. The instance is then
     /// frozen and can be swept [`REVEAL_WINDOW_SECS`] later.
     pub revealed_at: Option<u64>,
@@ -102,9 +111,11 @@ pub struct Registration {
     /// Required for NEP-413 only.
     pub nonce: Option<Base64VecU8>,
     pub format: Option<Format>,
-    /// Allows a commitment to a scheme outside [`SCHEMES`]. Not recommended:
-    /// nothing checks the name, and consumers may not recognize it.
-    pub custom_scheme: Option<bool>,
+    /// Allows a commitment to a scheme outside [`SCHEMES`] or a hash outside
+    /// [`HASHES`]. Not recommended: nothing checks the names, consumers may not
+    /// recognize them, and an unknown hash cannot be revealed until a later
+    /// version implements it.
+    pub custom: Option<bool>,
 }
 
 /// Rotation to a new commitment, signed by the currently committed key `R`.
@@ -116,8 +127,8 @@ pub struct Rotation {
     /// Required for NEP-413 only.
     pub nonce: Option<Base64VecU8>,
     pub format: Option<Format>,
-    /// See [`Registration::custom_scheme`].
-    pub custom_scheme: Option<bool>,
+    /// See [`Registration::custom`].
+    pub custom: Option<bool>,
 }
 
 /// How the message is wrapped before signing, so existing wallets can sign it.
@@ -158,7 +169,7 @@ impl Registry {
         signature: String,
         nonce: Option<Base64VecU8>,
         format: Option<Format>,
-        custom_scheme: Option<bool>,
+        custom: Option<bool>,
     ) {
         register_key(Registration {
             key,
@@ -166,7 +177,7 @@ impl Registry {
             signature,
             nonce,
             format,
-            custom_scheme,
+            custom,
         });
     }
 
@@ -177,7 +188,7 @@ impl Registry {
         signature: String,
         nonce: Option<Base64VecU8>,
         format: Option<Format>,
-        custom_scheme: Option<bool>,
+        custom: Option<bool>,
     ) {
         rotate(
             Rotation {
@@ -186,7 +197,7 @@ impl Registry {
                 signature,
                 nonce,
                 format,
-                custom_scheme,
+                custom,
             },
             "update",
         );
@@ -198,20 +209,20 @@ impl Registry {
     /// by whoever consumes the record. The key itself is only in the event, so
     /// the account stays within the zero-balance limit.
     pub fn recover(revealed: String) {
-        let (key, commitment, registered_at) = reveal(&revealed);
+        let (key, (commitment, registered_at, updated_at, _)) = reveal(&revealed);
         let revealed_at = env::block_timestamp() / 1_000_000_000;
         env::log_str(&format!(
-            r#"EVENT_JSON:{{"standard":"recover","version":"1.0.0","event":"recover","data":{{"revealed":"{}","commitment":"{commitment}","registered_at":{registered_at},"revealed_at":{revealed_at}}}}}"#,
+            r#"EVENT_JSON:{{"standard":"recover","version":"1.0.0","event":"recover","data":{{"revealed":"{}","commitment":"{commitment}","registered_at":{registered_at},"updated_at":{updated_at},"revealed_at":{revealed_at}}}}}"#,
             key.canonical(),
         ));
-        write_entry(&commitment, registered_at, Some(revealed_at));
+        write_entry(&commitment, registered_at, updated_at, Some(revealed_at));
     }
 
     /// Deletes a recovered instance once its reveal window has passed, sending
     /// its balance to the caller. Anyone may call it.
     pub fn sweep() -> Promise {
         let revealed_at = read_entry()
-            .and_then(|e| e.2)
+            .and_then(|e| e.3)
             .unwrap_or_else(|| env::panic_str("not recovered"));
         require!(
             env::block_timestamp() / 1_000_000_000 >= revealed_at + REVEAL_WINDOW_SECS,
@@ -222,8 +233,50 @@ impl Registry {
 
     /// Switches this instance to `v<version>.recover` and calls its `migrate`
     /// in the same receipt. If `migrate` fails, the code switch is rolled back.
+    ///
+    /// This version first checks the authorization as far as it can, so that
+    /// whoever publishes a later version cannot move instances to it without
+    /// their owners: a registration needs an empty instance and, if this
+    /// version can verify `K`'s scheme, `K`'s signature; a rotation needs an
+    /// unrevealed instance, the committed key if this version knows its hash,
+    /// and `R`'s signature if it can verify `R`'s scheme. Keys and hashes only
+    /// a later version knows are checked by that version alone.
     pub fn upgrade(version: u32, auth: Auth) -> Promise {
         require!(version > VERSION, "can only upgrade to a newer version");
+        let action = match &auth {
+            Auth::Register(_) => format!("register on v{version}"),
+            Auth::Rotate(_) => format!("upgrade to v{version}"),
+        };
+        match &auth {
+            Auth::Register(r) => {
+                let key = bound_key(&r.key);
+                require!(read_entry().is_none(), "already registered");
+                if key.verifiable() {
+                    key.verify(
+                        &r.signature,
+                        &message(&action, &r.commitment),
+                        r.nonce.as_ref(),
+                        r.format.unwrap_or_default(),
+                    );
+                }
+            }
+            Auth::Rotate(r) => {
+                let (commitment, _, _, revealed_at) =
+                    read_entry().unwrap_or_else(|| env::panic_str("not registered"));
+                require!(revealed_at.is_none(), "already recovered");
+                if HASHES.iter().any(|h| h.0 == commitment.hash) {
+                    let (key, _) = reveal(&r.revealed);
+                    if key.verifiable() {
+                        key.verify(
+                            &r.signature,
+                            &message(&action, &r.commitment),
+                            r.nonce.as_ref(),
+                            r.format.unwrap_or_default(),
+                        );
+                    }
+                }
+            }
+        }
         let code: AccountId = format!("v{version}.{REGISTRY}").parse().unwrap();
         Promise::new(env::current_account_id())
             .use_global_contract_by_account_id(code)
@@ -251,11 +304,14 @@ impl Registry {
     }
 
     pub fn get() -> Option<Entry> {
-        read_entry().map(|(commitment, registered_at, revealed_at)| Entry {
-            commitment: commitment.to_string(),
-            registered_at,
-            revealed_at,
-        })
+        read_entry().map(
+            |(commitment, registered_at, updated_at, revealed_at)| Entry {
+                commitment: commitment.to_string(),
+                registered_at,
+                updated_at,
+                revealed_at,
+            },
+        )
     }
 
     pub fn version() -> u32 {
@@ -267,15 +323,11 @@ impl Registry {
 /// first entry. The message names this version, so a registration signed for
 /// one version cannot be used to move the instance to another.
 fn register_key(registration: Registration) {
-    let key = Key::parse(&registration.key);
-    require!(
-        env::current_account_id() == canonical_account(&key.digest(KEY_HASH)),
-        "not the canonical account for this key"
-    );
+    let key = bound_key(&registration.key);
     require!(env::storage_read(ENTRY).is_none(), "already registered");
     let new = Commitment::parse(
         &registration.commitment,
-        registration.custom_scheme.unwrap_or(false),
+        registration.custom.unwrap_or(false),
     );
     key.verify(
         &registration.signature,
@@ -283,32 +335,39 @@ fn register_key(registration: Registration) {
         registration.nonce.as_ref(),
         registration.format.unwrap_or_default(),
     );
-    write_entry(&new, env::block_height(), None);
+    let now = env::block_height();
+    write_entry(&new, now, now, None);
+}
+
+/// Parses `key` and checks that this account is the one bound to it.
+fn bound_key(key: &str) -> Key {
+    let key = Key::parse(key);
+    require!(
+        env::current_account_id() == canonical_account(&key.digest(KEY_HASH)),
+        "not the canonical account for this key"
+    );
+    key
 }
 
 /// Verifies `rotation` by the currently committed key for `action` and stores
 /// its new commitment, keeping the original registration height.
 fn rotate(rotation: Rotation, action: &str) {
-    let (key, _, registered_at) = reveal(&rotation.revealed);
-    let new = Commitment::parse(
-        &rotation.commitment,
-        rotation.custom_scheme.unwrap_or(false),
-    );
+    let (key, (_, registered_at, _, _)) = reveal(&rotation.revealed);
+    let new = Commitment::parse(&rotation.commitment, rotation.custom.unwrap_or(false));
     key.verify(
         &rotation.signature,
         &message(action, &rotation.commitment),
         rotation.nonce.as_ref(),
         rotation.format.unwrap_or_default(),
     );
-    write_entry(&new, registered_at, None);
+    write_entry(&new, registered_at, env::block_height(), None);
 }
 
 /// Parses `revealed`, checks it against the stored commitment of a
-/// not-yet-recovered instance and returns it with the commitment and the
-/// original registration height.
-fn reveal(revealed: &str) -> (Key, Commitment, u64) {
-    let (commitment, registered_at, revealed_at) =
-        read_entry().unwrap_or_else(|| env::panic_str("not registered"));
+/// not-yet-recovered instance and returns it with the stored entry.
+fn reveal(revealed: &str) -> (Key, StoredEntry) {
+    let entry = read_entry().unwrap_or_else(|| env::panic_str("not registered"));
+    let (commitment, _, _, revealed_at) = &entry;
     require!(revealed_at.is_none(), "already recovered");
     let key = Key::parse(revealed);
     require!(
@@ -322,7 +381,7 @@ fn reveal(revealed: &str) -> (Key, Commitment, u64) {
         key.digest(&commitment.hash) == commitment.digest,
         "revealed key does not match commitment"
     );
-    (key, commitment, registered_at)
+    (key, entry)
 }
 
 /// `NEAR recovery: <action> <this account> commitment <scheme>:<hash>:<hex>`
@@ -349,6 +408,11 @@ impl Key {
     /// `hash("<scheme>:" ‖ raw)`
     fn digest(&self, hash: &str) -> Vec<u8> {
         digest(hash, &[self.scheme.as_bytes(), b":", &self.raw].concat())
+    }
+
+    /// Whether this version verifies signatures of this key's scheme.
+    fn verifiable(&self) -> bool {
+        SCHEMES.iter().any(|s| s.0 == self.scheme && s.2.is_some())
     }
 
     fn canonical(&self) -> String {
@@ -436,22 +500,22 @@ fn split(s: &str) -> (String, Vec<u8>) {
     let (scheme, data) = s
         .split_once(':')
         .unwrap_or_else(|| env::panic_str("expected <scheme>:<base64>"));
-    check_scheme_name(scheme);
+    check_name(scheme, "invalid scheme name");
     let raw = BASE64
         .decode(data)
         .unwrap_or_else(|_| env::panic_str("invalid base64"));
     (scheme.to_owned(), raw)
 }
 
-/// Any scheme name must be `[a-z0-9-]{1,32}`: it is a separator-free token that
-/// is safe to embed in messages and event JSON.
-fn check_scheme_name(scheme: &str) {
+/// Any scheme or hash name must be `[a-z0-9-]{1,32}`: a separator-free token
+/// that is safe to embed in messages and event JSON.
+fn check_name(name: &str, error: &str) {
     require!(
-        (1..=MAX_SCHEME_LEN).contains(&scheme.len())
-            && scheme
+        (1..=MAX_NAME_LEN).contains(&name.len())
+            && name
                 .bytes()
                 .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-')),
-        "invalid scheme name"
+        error
     );
 }
 
@@ -478,30 +542,37 @@ struct Commitment {
 }
 
 impl Commitment {
-    /// Parses a new commitment. The scheme must be canonical unless `custom`;
-    /// the hash must be one this version accepts. Lowercase hex only, so the
-    /// string signed in the message is canonical.
+    /// Parses a new commitment. The scheme and the hash must be known to this
+    /// version unless `custom`. Lowercase hex only, so the string signed in the
+    /// message is canonical.
     fn parse(s: &str, custom: bool) -> Self {
         let mut parts = s.splitn(3, ':');
         let (Some(scheme), Some(hash), Some(hex)) = (parts.next(), parts.next(), parts.next())
         else {
             env::panic_str("expected <scheme>:<hash>:<hex>")
         };
-        check_scheme_name(scheme);
+        check_name(scheme, "invalid scheme name");
+        check_name(hash, "invalid hash name");
         require!(
             custom || SCHEMES.iter().any(|s| s.0 == scheme),
-            "unknown scheme; set custom_scheme to commit to a non-canonical one"
+            "unknown scheme; set custom to commit to a non-canonical one"
         );
-        let &(_, len) = HASHES
-            .iter()
-            .find(|h| h.0 == hash)
-            .unwrap_or_else(|| env::panic_str("unsupported hash"));
+        match HASHES.iter().find(|h| h.0 == hash) {
+            Some(&(_, len)) => require!(hex.len() == 2 * len, "invalid commitment length"),
+            None => require!(
+                custom,
+                "unknown hash; set custom to commit to a hash this version cannot reveal"
+            ),
+        }
+        require!(
+            hex.len() % 2 == 0 && CUSTOM_DIGEST_LEN.contains(&(hex.len() / 2)),
+            "invalid commitment length"
+        );
         let nibble = |c: u8| match c {
             b'0'..=b'9' => c - b'0',
             b'a'..=b'f' => c - b'a' + 10,
             _ => env::panic_str("commitment must be lowercase hex"),
         };
-        require!(hex.len() == 2 * len, "invalid commitment length");
         let digest = hex
             .as_bytes()
             .chunks(2)
@@ -522,12 +593,15 @@ impl std::fmt::Display for Commitment {
     }
 }
 
-/// `(commitment, registered_at, revealed_at)`
-fn read_entry() -> Option<(Commitment, u64, Option<u64>)> {
-    let (scheme, hash, digest, registered_at, revealed_at): (
+/// `(commitment, registered_at, updated_at, revealed_at)`
+type StoredEntry = (Commitment, u64, u64, Option<u64>);
+
+fn read_entry() -> Option<StoredEntry> {
+    let (scheme, hash, digest, registered_at, updated_at, revealed_at): (
         String,
         String,
         Vec<u8>,
+        u64,
         u64,
         Option<u64>,
     ) = borsh::from_slice(&env::storage_read(ENTRY)?).unwrap();
@@ -536,12 +610,18 @@ fn read_entry() -> Option<(Commitment, u64, Option<u64>)> {
         hash,
         digest,
     };
-    Some((commitment, registered_at, revealed_at))
+    Some((commitment, registered_at, updated_at, revealed_at))
 }
 
-fn write_entry(commitment: &Commitment, registered_at: u64, revealed_at: Option<u64>) {
-    let c = commitment;
-    let entry = (&c.scheme, &c.hash, &c.digest, registered_at, revealed_at);
+fn write_entry(c: &Commitment, registered_at: u64, updated_at: u64, revealed_at: Option<u64>) {
+    let entry = (
+        &c.scheme,
+        &c.hash,
+        &c.digest,
+        registered_at,
+        updated_at,
+        revealed_at,
+    );
     env::storage_write(ENTRY, &borsh::to_vec(&entry).unwrap());
 }
 
